@@ -1,0 +1,32 @@
+# Read-only jobs load scripts from this run's checkout; no persisted credentials or dependencies.
+name: Check PR Content
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-content-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-content:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout check modules
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Check PR content
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const check = require(process.env.GITHUB_WORKSPACE + '/.github/scripts/check-pr-content.cjs');
+            await check({ github, context, core });

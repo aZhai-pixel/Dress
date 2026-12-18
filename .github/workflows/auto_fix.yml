@@ -1,0 +1,357 @@
+# Auto-fix Image Files
+#
+# PR 评论 /auto-fix 触发 (仅维护者或 PR 作者).
+# 对变更图片: 去除全部 EXIF, 循环压缩至 <= 1 MiB, 再 push 回 PR 分支.
+# push 成功后显式请求 size / EXIF 补跑；dispatch 不产生 PR required check.
+#
+# 重要常量 / 行为:
+#   IMAGE_EXT   与 size/exif 对齐的图片后缀
+#   MAX_SIZE    1024 * 1024 (1 MiB)
+#   EXIF        exiftool -all= 全清 (与检查评论说明一致)
+#   压缩        循环降质/缩小直到 <= 1 MiB; 仍失败才 reset 且不 push
+#   push        显式 git push <head-repo-url> HEAD:<head-ref>, 不依赖 gh 建立的 upstream
+#               (PR head 分支名等于默认分支 master 时, gh 会把本地分支改名为
+#                "<fork-owner>/master", 裸 git push 在 push.default=simple 下直接
+#                fatal: The upstream branch ... does not match -> exit 128)
+#
+name: Auto-fix Image Files
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  auto-fix:
+    name: Auto-fix Images (EXIF & Size)
+    if: >
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/auto-fix') &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER' ||
+       github.event.comment.author_association == 'COLLABORATOR' ||
+       github.event.comment.user.login == github.event.issue.user.login)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: write
+    outputs:
+      push_reason: ${{ steps.push.outputs.reason }}
+      pushed_sha: ${{ steps.push.outputs.head_sha }}
+      previous_sha: ${{ steps.push.outputs.previous_sha }}
+      compress_outcome: ${{ steps.compress.outcome }}
+      push_outcome: ${{ steps.push.outcome }}
+      failed_list: ${{ steps.compress.outputs.failed_list }}
+      comment_id: ${{ steps.init.outputs.comment_id }}
+    defaults:
+      run:
+        working-directory: auto-fix-images
+    steps:
+      # Keep the mutable PR image tree separate from trusted automation.
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: auto-fix-images
+
+      # issue_comment github.sha is the trusted default-branch commit, not PR code.
+      - name: Checkout trusted automation
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: .github/scripts
+          path: auto-fix-trusted
+
+      - name: Acknowledge command and start processing
+        id: init
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').acknowledge({ github, context, core });
+
+      - name: Setup Git identity and auth
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+
+      - name: Checkout PR branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr checkout ${{ github.event.issue.number }}
+
+      - name: Resolve PR head
+        id: prhead
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').resolveHead({ github, context, core });
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl imagemagick jpegoptim optipng pngquant
+
+      - name: Get list of changed image files
+        env:
+          EXPECTED_HEAD: ${{ steps.prhead.outputs.head_sha }}
+          PR_BASE_SHA: ${{ steps.prhead.outputs.base_sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$EXPECTED_HEAD" ]; then
+            echo "::error::PR head changed during checkout; retry with the latest commit."
+            exit 1
+          fi
+          echo "BASE_SHA=$head" >> "$GITHUB_ENV"
+
+          git diff --name-only --diff-filter=ACMR -z "$PR_BASE_SHA...$head" -- \
+            | grep -ziE '\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$' \
+            > "$RUNNER_TEMP/changed_images.txt" || {
+              status=("${PIPESTATUS[@]}")
+              if [ "${status[0]}" -ne 0 ] || [ "${status[1]}" -ne 1 ]; then exit 1; fi
+            }
+
+      - name: Process Phase 1 - Remove EXIF Data
+        run: |
+          if [ ! -s "$RUNNER_TEMP/changed_images.txt" ]; then exit 0; fi
+
+          exif_files_changed=0
+          while IFS= read -r -d '' file; do
+            file="./$file"
+            # A Git symlink is not an image, including when its target exists.
+            if [ -L "$file" ]; then continue; fi
+            if [ -f "$file" ]; then
+              count=$(exiftool -EXIF:all -S -q -- "$file" 2>/dev/null | wc -l || echo 0)
+              if [ "$count" -gt 0 ]; then
+                echo "Removing EXIF: $file"
+                exiftool -all= -overwrite_original "$file"
+                git add -- "$file"
+                exif_files_changed=1
+              fi
+            fi
+          done < "$RUNNER_TEMP/changed_images.txt"
+
+          if [ "$exif_files_changed" -eq 1 ]; then
+            git commit -m "chore: auto-remove EXIF data from images" || true
+          fi
+
+      - name: Process Phase 2 - Compress Oversized Images
+        id: compress
+        continue-on-error: true
+        run: |
+          if [ ! -s "$RUNNER_TEMP/changed_images.txt" ]; then exit 0; fi
+
+          size_files_changed=0
+          failed_files=()
+          MAX_SIZE=$((1024 * 1024))
+          MAX_ATTEMPTS=20
+
+          file_size() {
+            stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0
+          }
+
+          while IFS= read -r -d '' file; do
+            file="./$file"
+            # A Git symlink is not an image, including when its target exists.
+            if [ -L "$file" ]; then continue; fi
+            if [ ! -f "$file" ]; then continue; fi
+
+            size=$(file_size "$file")
+            if [ "$size" -le "$MAX_SIZE" ]; then continue; fi
+
+            echo "Compressing: $file ($size bytes)"
+            ext_lower=$(echo "${file##*.}" | tr '[:upper:]' '[:lower:]')
+            attempt=0
+
+            while [ "$(file_size "$file")" -gt "$MAX_SIZE" ] && [ "$attempt" -lt "$MAX_ATTEMPTS" ]; do
+              attempt=$((attempt + 1))
+              echo "  attempt $attempt / $MAX_ATTEMPTS"
+
+              case "$ext_lower" in
+                jpg|jpeg|jfif)
+                  if [ "$attempt" -eq 1 ]; then
+                    jpegoptim --size=990k "$file" || true
+                  elif [ "$attempt" -le 8 ]; then
+                    # 75, 65, 55, ... down
+                    q=$((85 - attempt * 10))
+                    [ "$q" -lt 25 ] && q=25
+                    mogrify -quality "$q" "$file"
+                  else
+                    mogrify -resize 90% -quality 40 "$file"
+                  fi
+                  ;;
+                png)
+                  if [ "$attempt" -le 5 ]; then
+                    pngquant --quality=40-70 --ext .png --force "$file" || optipng -o2 "$file" || true
+                  else
+                    mogrify -resize 90% "$file"
+                  fi
+                  ;;
+                *)
+                  if [ "$attempt" -le 5 ]; then
+                    q=$((80 - attempt * 10))
+                    [ "$q" -lt 25 ] && q=25
+                    mogrify -quality "$q" "$file"
+                  else
+                    mogrify -resize 90% -quality 40 "$file"
+                  fi
+                  ;;
+              esac
+            done
+
+            new_size=$(file_size "$file")
+            if [ "$new_size" -gt "$MAX_SIZE" ]; then
+              echo "Failed to compress $file below 1 MiB (Current: $new_size bytes)"
+              failed_files+=("$file")
+            else
+              echo "OK: $file -> $new_size bytes"
+              git add -- "$file"
+              size_files_changed=1
+            fi
+          done < "$RUNNER_TEMP/changed_images.txt"
+
+          if [ ${#failed_files[@]} -gt 0 ]; then
+            echo "Some files failed to compress below 1 MiB after $MAX_ATTEMPTS attempts."
+            {
+              echo "failed=true"
+              echo "failed_list<<EOF"
+              for f in "${failed_files[@]}"; do echo "- $f"; done
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+
+            # Drop local commits / dirty tree so we never push a half-fixed state
+            git reset --hard "$BASE_SHA"
+            exit 1
+          fi
+
+          if [ "$size_files_changed" -eq 1 ]; then
+            git commit -m "chore: auto-compress oversized images" || true
+          fi
+
+      - name: Push Changes
+        id: push
+        if: steps.compress.outcome != 'failure'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUSH_URL: ${{ steps.prhead.outputs.push_url }}
+          HEAD_REF: ${{ steps.prhead.outputs.head_ref }}
+        run: |
+          # Compare with the snapshot taken before any local commit. `@{u}` is not
+          # usable here: `gh pr checkout` checks the PR head out of
+          # refs/pull/<n>/head, which has no remote-tracking ref, and for a head
+          # branch named like the default branch it renames the local branch to
+          # "<fork-owner>/<branch>", so a bare `git push` dies with exit 128.
+          if git diff --quiet "${BASE_SHA}..HEAD"; then
+            echo "No changes made during processing."
+            echo "reason=no_changes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$HEAD_REF" ] || [ -z "$PUSH_URL" ]; then
+            echo "::error::Missing PR head metadata, cannot push back."
+            echo "reason=push_failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "Pushing changes back to $PUSH_URL refs/heads/$HEAD_REF ..."
+          set +e
+          out=$(git push "$PUSH_URL" "HEAD:refs/heads/$HEAD_REF" 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+
+          if [ "$rc" -eq 0 ]; then
+            {
+              echo "reason=pushed"
+              echo "head_sha=$(git rev-parse HEAD)"
+              echo "previous_sha=$BASE_SHA"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "$out" in
+            *Permission*|*permission*|*403*|*denied*)
+              echo "reason=push_denied" >> "$GITHUB_OUTPUT" ;;
+            *non-fast-forward*|*rejected*)
+              echo "reason=push_rejected" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "reason=push_failed" >> "$GITHUB_OUTPUT" ;;
+          esac
+          exit "$rc"
+
+  # A bot-triggered pull_request run can require approval. This separate job
+  # requests immediate feedback without granting Actions write to image processing.
+  recheck:
+    needs: auto-fix
+    if: ${{ !cancelled() && needs.auto-fix.outputs.push_reason == 'pushed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    outputs:
+      requests: ${{ steps.dispatch.outputs.requests }}
+    steps:
+      # issue_comment github.sha is the trusted default-branch commit, not PR code.
+      - name: Checkout trusted automation
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: .github/scripts
+          path: auto-fix-trusted
+
+      - name: Request image rechecks
+        id: dispatch
+        uses: actions/github-script@v9.0.0
+        env:
+          HEAD_SHA: ${{ needs.auto-fix.outputs.pushed_sha }}
+          PREVIOUS_SHA: ${{ needs.auto-fix.outputs.previous_sha }}
+        with:
+          script: |
+            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').dispatch({ github, context, core, process, setTimeout });
+
+  report:
+    needs: [auto-fix, recheck]
+    if: ${{ always() && !cancelled() && needs.auto-fix.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # issue_comment github.sha is the trusted default-branch commit, not PR code.
+      - name: Checkout trusted automation
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: .github/scripts
+          path: auto-fix-trusted
+
+      - name: Report Completion
+        uses: actions/github-script@v9.0.0
+        env:
+          COMPRESS_OUTCOME: ${{ needs.auto-fix.outputs.compress_outcome }}
+          PUSH_OUTCOME: ${{ needs.auto-fix.outputs.push_outcome }}
+          PUSH_REASON: ${{ needs.auto-fix.outputs.push_reason }}
+          REQUESTS: ${{ needs.recheck.outputs.requests }}
+          FAILED_LIST: ${{ needs.auto-fix.outputs.failed_list }}
+          COMMENT_ID: ${{ needs.auto-fix.outputs.comment_id }}
+        with:
+          script: |
+            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').report({ github, context, process });
